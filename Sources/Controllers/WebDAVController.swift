@@ -95,22 +95,87 @@ struct WebDAVController: RouteCollection {
             ))
             if depth != "0" {
                 let children = try await api.listChildren(folderID: nil, token: user.token)
+                var seenNames: Set<String> = []
                 for child in children {
-                    entries.append(makeEntry(child, req: req, segments: [child.filename]))
+                    let childSegments = [child.filename]
+                    if await SafeSaveStaging.shared.isHiddenOriginal(user: user.username, segments: childSegments) {
+                        continue
+                    }
+                    seenNames.insert(child.filename)
+                    entries.append(makeEntry(child, req: req, segments: childSegments))
+                }
+                let staged = await SafeSaveStaging.shared.listDirectChildren(user: user.username, parentSegments: [])
+                for item in staged where !seenNames.contains(item.name) {
+                    entries.append(makeStagedEntry(item, req: req, segments: [item.name]))
                 }
             }
         } else {
             if containsPlatformMetadata(segments) {
                 throw Abort(.notFound)
             }
+            if await SafeSaveStaging.shared.isHiddenOriginal(user: user.username, segments: segments) {
+                throw Abort(.notFound)
+            }
+            if SafeSaveStaging.isSafeSavePath(segments) {
+                if let stagedFile = await SafeSaveStaging.shared.getFile(user: user.username, segments: segments) {
+                    entries.append(DAVEntry(
+                        href: href(req: req, segments: segments, isCollection: false),
+                        displayName: segments.last ?? "",
+                        isCollection: false,
+                        size: Int64(stagedFile.data.count),
+                        contentType: stagedFile.contentType,
+                        lastModified: stagedFile.modified,
+                        created: stagedFile.modified
+                    ))
+                    return multistatusResponse(buildMultistatus(entries))
+                }
+                if let parked = await SafeSaveStaging.shared.getParked(user: user.username, segments: segments) {
+                    entries.append(makeEntry(parked.file, req: req, segments: segments))
+                    return multistatusResponse(buildMultistatus(entries))
+                }
+                if let stagedDir = await SafeSaveStaging.shared.hasDir(user: user.username, segments: segments) {
+                    entries.append(DAVEntry(
+                        href: href(req: req, segments: segments, isCollection: true),
+                        displayName: segments.last ?? "",
+                        isCollection: true,
+                        size: 0,
+                        contentType: "httpd/unix-directory",
+                        lastModified: stagedDir.modified,
+                        created: stagedDir.modified
+                    ))
+                    if depth != "0" {
+                        let stagedChildren = await SafeSaveStaging.shared.listDirectChildren(
+                            user: user.username, parentSegments: segments)
+                        for item in stagedChildren {
+                            entries.append(makeStagedEntry(item, req: req, segments: segments + [item.name]))
+                        }
+                    }
+                    return multistatusResponse(buildMultistatus(entries))
+                }
+                if !(await SafeSaveStaging.shared.isServerFallback(user: user.username, segments: segments)) {
+                    throw Abort(.notFound)
+                }
+            }
+
             guard let target = try await api.resolvePath(segments, token: user.token) else {
                 throw Abort(.notFound)
             }
             entries.append(makeEntry(target, req: req, segments: segments))
             if target.isDirectory && depth != "0" {
                 let children = try await api.listChildren(folderID: target.id, token: user.token)
+                var seenNames: Set<String> = []
                 for child in children {
-                    entries.append(makeEntry(child, req: req, segments: segments + [child.filename]))
+                    let childSegments = segments + [child.filename]
+                    if await SafeSaveStaging.shared.isHiddenOriginal(user: user.username, segments: childSegments) {
+                        continue
+                    }
+                    seenNames.insert(child.filename)
+                    entries.append(makeEntry(child, req: req, segments: childSegments))
+                }
+                let staged = await SafeSaveStaging.shared.listDirectChildren(
+                    user: user.username, parentSegments: segments)
+                for item in staged where !seenNames.contains(item.name) {
+                    entries.append(makeStagedEntry(item, req: req, segments: segments + [item.name]))
                 }
             }
         }
@@ -124,6 +189,27 @@ struct WebDAVController: RouteCollection {
         let segments = pathSegments(req)
         if containsPlatformMetadata(segments) {
             throw Abort(.notFound)
+        }
+        if SafeSaveStaging.isSafeSavePath(segments) {
+            let isStagedFile = await SafeSaveStaging.shared.getFile(user: user.username, segments: segments) != nil
+            let isParked = await SafeSaveStaging.shared.getParked(user: user.username, segments: segments) != nil
+            let isStagedDir = await SafeSaveStaging.shared.hasDir(user: user.username, segments: segments) != nil
+            if isStagedFile || isParked || isStagedDir {
+                let targetHREF = escapeXML(href(req: req, segments: segments, isCollection: isStagedDir))
+                let body = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                    <D:response>
+                    <D:href>\(targetHREF)</D:href>
+                    <D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+                    </D:response>
+                    </D:multistatus>
+                    """
+                return multistatusResponse(body)
+            }
+            if !(await SafeSaveStaging.shared.isServerFallback(user: user.username, segments: segments)) {
+                throw Abort(.notFound)
+            }
         }
         let target = try await api.resolvePath(segments, token: user.token)
         guard target != nil else { throw Abort(.notFound) }
@@ -147,8 +233,39 @@ struct WebDAVController: RouteCollection {
         let api = apiClient(for: req)
         let segments = pathSegments(req)
         guard !segments.isEmpty,
-              !containsPlatformMetadata(segments),
-              let file = try await api.resolvePath(segments, token: user.token) else {
+              !containsPlatformMetadata(segments) else {
+            throw Abort(.notFound)
+        }
+        if await SafeSaveStaging.shared.isHiddenOriginal(user: user.username, segments: segments) {
+            throw Abort(.notFound)
+        }
+        if SafeSaveStaging.isSafeSavePath(segments) {
+            if let staged = await SafeSaveStaging.shared.getFile(user: user.username, segments: segments) {
+                let res = Response(status: .ok)
+                res.headers.replaceOrAdd(name: .contentType, value: staged.contentType)
+                res.headers.replaceOrAdd(name: .contentLength, value: String(staged.data.count))
+                res.headers.replaceOrAdd(name: "Accept-Ranges", value: "bytes")
+                res.headers.replaceOrAdd(name: .lastModified, value: Self.makeHTTPDateFormatter().string(from: staged.modified))
+                if req.method != .HEAD {
+                    res.body = .init(data: staged.data)
+                }
+                return res
+            }
+            if let parked = await SafeSaveStaging.shared.getParked(user: user.username, segments: segments) {
+                guard !parked.file.isDirectory else {
+                    throw Abort(.methodNotAllowed, reason: "Cannot GET a directory")
+                }
+                guard let fileID = parked.file.id else { throw Abort(.internalServerError) }
+                if req.method == .HEAD {
+                    return headResponse(for: parked.file)
+                }
+                return try await api.download(fileID: fileID, headers: req.headers, token: user.token)
+            }
+            if !(await SafeSaveStaging.shared.isServerFallback(user: user.username, segments: segments)) {
+                throw Abort(.notFound)
+            }
+        }
+        guard let file = try await api.resolvePath(segments, token: user.token) else {
             throw Abort(.notFound)
         }
         guard !file.isDirectory else {
@@ -159,14 +276,7 @@ struct WebDAVController: RouteCollection {
         }
 
         if req.method == .HEAD {
-            let res = Response(status: .ok)
-            res.headers.replaceOrAdd(name: .contentType, value: file.contentType)
-            res.headers.replaceOrAdd(name: .contentLength, value: String(file.size))
-            res.headers.replaceOrAdd(name: "Accept-Ranges", value: "bytes")
-            if let modified = file.lastModified ?? file.createdAt {
-                res.headers.replaceOrAdd(name: .lastModified, value: Self.makeHTTPDateFormatter().string(from: modified))
-            }
-            return res
+            return headResponse(for: file)
         }
 
         return try await api.download(fileID: fileID, headers: req.headers, token: user.token)
@@ -190,6 +300,45 @@ struct WebDAVController: RouteCollection {
               contentLength >= 0 else {
             throw Abort(.lengthRequired)
         }
+
+        if SafeSaveStaging.isSafeSavePath(segments) {
+            if contentLength <= Int64(SafeSaveStaging.maxFileBytes) {
+                var data = Data()
+                data.reserveCapacity(Int(contentLength))
+                var exceeded = false
+                for try await chunk in req.body {
+                    if data.count + chunk.readableBytes > SafeSaveStaging.maxFileBytes {
+                        exceeded = true
+                        break
+                    }
+                    if let bytes = chunk.getBytes(at: chunk.readerIndex, length: chunk.readableBytes) {
+                        data.append(contentsOf: bytes)
+                    }
+                }
+                if !exceeded,
+                   let created = await SafeSaveStaging.shared.putFile(
+                       user: user.username, segments: segments, data: data, contentType: contentType)
+                {
+                    return Response(status: created ? .created : .noContent)
+                }
+                // Exceeded aggregate staging cap: materialize parent & upload collected bytes to server.
+                try await materializeStagedParents(for: segments, user: user, api: api)
+                let parentSegments = Array(segments.dropLast())
+                let parentID = try await resolveParentID(req, segments: parentSegments, token: user.token)
+                let existing = try await api.resolvePath(segments, token: user.token)
+                return try await api.uploadData(
+                    filename: filename,
+                    parentID: parentID,
+                    existingFileID: existing?.id,
+                    data: data,
+                    contentType: contentType,
+                    token: user.token
+                )
+            }
+            // Large (>16 MiB) Safe Save file: materialize staged `.sb-*` parent dir and stream to server.
+            try await materializeStagedParents(for: segments, user: user, api: api)
+        }
+
         let parentSegments = Array(segments.dropLast())
         let parentID = try await resolveParentID(req, segments: parentSegments, token: user.token)
 
@@ -218,6 +367,10 @@ struct WebDAVController: RouteCollection {
         if containsPlatformMetadata(segments) {
             return Response(status: .created)
         }
+        if SafeSaveStaging.isSafeSavePath(segments) {
+            await SafeSaveStaging.shared.createDir(user: user.username, segments: segments)
+            return Response(status: .created)
+        }
 
         if try await api.resolvePath(segments, token: user.token) != nil {
             throw Abort(.methodNotAllowed, reason: "Resource already exists")
@@ -237,6 +390,13 @@ struct WebDAVController: RouteCollection {
         if containsPlatformMetadata(segments) {
             return Response(status: .noContent)
         }
+        if SafeSaveStaging.isSafeSavePath(segments) {
+            let wasFallback = await SafeSaveStaging.shared.isServerFallback(user: user.username, segments: segments)
+            _ = await SafeSaveStaging.shared.deletePath(user: user.username, segments: segments)
+            if !wasFallback {
+                return Response(status: .noContent)
+            }
+        }
         guard !segments.isEmpty,
               let file = try await api.resolvePath(segments, token: user.token) else {
             throw Abort(.notFound)
@@ -251,24 +411,110 @@ struct WebDAVController: RouteCollection {
         let user = try req.auth.require(WebDAVUser.self)
         let api = apiClient(for: req)
         let srcSegments = pathSegments(req)
-        guard !srcSegments.isEmpty,
-              let source = try await api.resolvePath(srcSegments, token: user.token),
+        let destSegments = try destinationSegments(req)
+        guard !srcSegments.isEmpty else { throw Abort(.notFound) }
+        guard let destName = destSegments.last, !destName.isEmpty else { throw Abort(.badRequest) }
+        let overwrite = (req.headers.first(name: "Overwrite") ?? "T").uppercased() != "F"
+
+        // Case 1: macOS Safe Save rolling back a parked original (`MOVE foo.sb-xxxx -> foo`)
+        if let parked = await SafeSaveStaging.shared.getParked(user: user.username, segments: srcSegments),
+           parked.originalSegments == destSegments
+        {
+            _ = await SafeSaveStaging.shared.takeParked(user: user.username, segments: srcSegments)
+            return Response(status: .noContent)
+        }
+
+        // Case 2: macOS Safe Save parking an existing real file (`MOVE foo -> foo.sb-xxxx`)
+        // Keep the original file untouched in FynnCloud so Step 3 overwrites its UUID in-place.
+        if !SafeSaveStaging.isSafeSavePath(srcSegments) && SafeSaveStaging.isSafeSavePath(destSegments) {
+            guard let source = try await api.resolvePath(srcSegments, token: user.token) else {
+                throw Abort(.notFound)
+            }
+            if !source.isDirectory {
+                await SafeSaveStaging.shared.parkOriginal(
+                    user: user.username,
+                    originalSegments: srcSegments,
+                    parkedSegments: destSegments,
+                    file: source
+                )
+                return Response(status: .created)
+            }
+        }
+
+        // Case 3: macOS Safe Save committing a staged temp file (`MOVE foo.sb-xxxx/foo -> foo`)
+        if let staged = await SafeSaveStaging.shared.getFile(user: user.username, segments: srcSegments),
+           !SafeSaveStaging.isSafeSavePath(destSegments)
+        {
+            let parkedOriginal = await SafeSaveStaging.shared.consumeHiddenOriginal(
+                user: user.username, segments: destSegments)
+            let existingDest: FileIndexItemDTO?
+            if let parkedOriginal {
+                existingDest = parkedOriginal
+            } else {
+                existingDest = try await api.resolvePath(destSegments, token: user.token)
+            }
+            if parkedOriginal == nil, existingDest != nil, !overwrite {
+                throw Abort(.preconditionFailed)
+            }
+            if existingDest?.isDirectory == true {
+                throw Abort(.methodNotAllowed, reason: "Cannot overwrite directory with file")
+            }
+
+            let destParentSegments = Array(destSegments.dropLast())
+            let destParentID: UUID?
+            if let existingParent = existingDest?.parent?.id {
+                destParentID = existingParent
+            } else {
+                destParentID = try await resolveParentID(req, segments: destParentSegments, token: user.token)
+            }
+
+            _ = try await api.uploadData(
+                filename: destName,
+                parentID: destParentID,
+                existingFileID: existingDest?.id,
+                data: staged.data,
+                contentType: staged.contentType,
+                token: user.token
+            )
+            _ = await SafeSaveStaging.shared.takeFile(user: user.username, segments: srcSegments)
+            return Response(status: (parkedOriginal != nil || existingDest == nil) ? .created : .noContent)
+        }
+
+        // Case 4: Standard MOVE on FynnCloud Drive (including >16 MiB Safe Save server fallback)
+        guard let source = try await api.resolvePath(srcSegments, token: user.token),
               let sourceID = source.id else {
             throw Abort(.notFound)
         }
 
-        let destSegments = try destinationSegments(req)
-        guard let destName = destSegments.last, !destName.isEmpty else { throw Abort(.badRequest) }
-        let overwrite = (req.headers.first(name: "Overwrite") ?? "T").uppercased() != "F"
         let destParentSegments = Array(destSegments.dropLast())
         let destParentID = try await resolveParentID(req, segments: destParentSegments, token: user.token)
 
-        var created = true
-        if let existingDest = try await api.resolvePath(destSegments, token: user.token),
-           let existingID = existingDest.id {
-            guard overwrite else { throw Abort(.preconditionFailed) }
+        let parkedOriginal = await SafeSaveStaging.shared.consumeHiddenOriginal(
+            user: user.username, segments: destSegments)
+        let existingDest: FileIndexItemDTO?
+        if let parkedOriginal {
+            existingDest = parkedOriginal
+        } else {
+            existingDest = try await api.resolvePath(destSegments, token: user.token)
+        }
+
+        if let existingDest, let existingID = existingDest.id {
+            guard parkedOriginal != nil || overwrite else { throw Abort(.preconditionFailed) }
+            if !source.isDirectory && !existingDest.isDirectory {
+                // Overwrite destination in-place so UUID, shares, favorites, and version history are preserved.
+                try await api.overwriteFromFile(
+                    sourceFileID: sourceID,
+                    sourceSize: source.size,
+                    targetFileID: existingID,
+                    filename: destName,
+                    parentID: destParentID,
+                    contentType: source.contentType,
+                    token: user.token
+                )
+                try await api.delete(fileID: sourceID, token: user.token)
+                return Response(status: parkedOriginal != nil ? .created : .noContent)
+            }
             try await api.delete(fileID: existingID, token: user.token)
-            created = false
         }
 
         if source.parent?.id == destParentID {
@@ -280,7 +526,7 @@ struct WebDAVController: RouteCollection {
             }
         }
 
-        return Response(status: created ? .created : .noContent)
+        return Response(status: (existingDest == nil || parkedOriginal != nil) ? .created : .noContent)
     }
 
     func copy(req: Request) async throws -> Response {
@@ -390,6 +636,59 @@ struct WebDAVController: RouteCollection {
         default:
             return false
         }
+    }
+
+    private func headResponse(for file: FileIndexItemDTO) -> Response {
+        let res = Response(status: .ok)
+        res.headers.replaceOrAdd(name: .contentType, value: file.contentType)
+        res.headers.replaceOrAdd(name: .contentLength, value: String(file.size))
+        res.headers.replaceOrAdd(name: "Accept-Ranges", value: "bytes")
+        if let modified = file.lastModified ?? file.createdAt {
+            res.headers.replaceOrAdd(name: .lastModified, value: Self.makeHTTPDateFormatter().string(from: modified))
+        }
+        return res
+    }
+
+    private func makeStagedEntry(
+        _ item: SafeSaveStaging.ChildSummary,
+        req: Request,
+        segments: [String]
+    ) -> DAVEntry {
+        DAVEntry(
+            href: href(req: req, segments: segments, isCollection: item.isDirectory),
+            displayName: item.name,
+            isCollection: item.isDirectory,
+            size: item.size,
+            contentType: item.contentType,
+            lastModified: item.modified,
+            created: item.modified
+        )
+    }
+
+    /// Materializes any in-memory staged `.sb-*` ancestor directories on the FynnCloud server when
+    /// a Safe Save file exceeds the in-memory staging cap and falls back to server-side streaming.
+    private func materializeStagedParents(
+        for segments: [String],
+        user: WebDAVUser,
+        api: FynnCloudAPIClient
+    ) async throws {
+        let parentSegments = Array(segments.dropLast())
+        guard !parentSegments.isEmpty else { return }
+        var current: [String] = []
+        var parentID: UUID? = nil
+        for seg in parentSegments {
+            current.append(seg)
+            if let existing = try await api.resolvePath(current, token: user.token) {
+                parentID = existing.id
+            } else {
+                let created = try await api.createDirectory(name: seg, parentID: parentID, token: user.token)
+                parentID = created.id
+                if SafeSaveStaging.isSafeSaveSegment(seg) {
+                    await SafeSaveStaging.shared.markServerFallback(user: user.username, segments: current)
+                }
+            }
+        }
+        await SafeSaveStaging.shared.markServerFallback(user: user.username, segments: segments)
     }
 
     private func makeEntry(_ file: FileIndexItemDTO, req: Request, segments: [String]) -> DAVEntry {

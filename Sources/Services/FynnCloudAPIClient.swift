@@ -261,6 +261,147 @@ struct FynnCloudAPIClient: Sendable {
         return Response(status: existingFileID == nil ? .created : .noContent)
     }
 
+    func uploadData(
+        filename: String,
+        parentID: UUID?,
+        existingFileID: UUID?,
+        data: Data,
+        contentType: String,
+        token: String
+    ) async throws -> Response {
+        if data.isEmpty, existingFileID == nil {
+            return try await createEmptyFile(name: filename, parentID: parentID, token: token)
+        }
+
+        let totalSize = Int64(data.count)
+        let session = try await initiateMultipart(
+            fileID: existingFileID,
+            filename: filename,
+            contentType: contentType,
+            totalSize: totalSize,
+            parentID: parentID,
+            token: token
+        )
+
+        let chunkSize = Int(Swift.max(Int64(5 * 1024 * 1024), Swift.min(session.maxChunkSize, Int64(16 * 1024 * 1024))))
+        var completedParts: [PartResultDTO] = []
+
+        do {
+            if !data.isEmpty {
+                var offset = 0
+                var partNumber = 1
+                while offset < data.count {
+                    let end = Swift.min(offset + chunkSize, data.count)
+                    let slice = data.subdata(in: offset..<end)
+                    let part = try await sendPart(
+                        body: .bytes(ByteBuffer(data: slice)),
+                        size: Int64(slice.count),
+                        partNumber: partNumber,
+                        session: session
+                    )
+                    completedParts.append(part)
+                    offset = end
+                    partNumber += 1
+                }
+            }
+            try await completeMultipart(parts: completedParts, session: session)
+        } catch {
+            await abortMultipart(session: session)
+            throw error
+        }
+
+        return Response(status: existingFileID == nil ? .created : .noContent)
+    }
+
+    /// Streams an existing file's bytes into another existing file ID via multipart update so
+    /// MOVE-overwrite preserves the destination file's UUID, shares, and version history.
+    func overwriteFromFile(
+        sourceFileID: UUID,
+        sourceSize: Int64,
+        targetFileID: UUID,
+        filename: String,
+        parentID: UUID?,
+        contentType: String,
+        token: String
+    ) async throws {
+        var downloadReq = HTTPClientRequest(url: "\(baseURL)/api/files/\(sourceFileID.uuidString)/download")
+        downloadReq.method = .GET
+        downloadReq.headers.bearerAuthorization = BearerAuthorization(token: token)
+        let downloadRes = try await client.execute(downloadReq, timeout: .minutes(60))
+        guard downloadRes.status == .ok else {
+            throw Abort(downloadRes.status)
+        }
+
+        let session = try await initiateMultipart(
+            fileID: targetFileID,
+            filename: filename,
+            contentType: contentType,
+            totalSize: sourceSize,
+            parentID: parentID,
+            token: token
+        )
+        let chunkSize = Swift.max(Int64(5 * 1024 * 1024), Swift.min(session.maxChunkSize, Int64(16 * 1024 * 1024)))
+        var completedParts: [PartResultDTO] = []
+
+        do {
+            if sourceSize <= 0 {
+                for try await _ in downloadRes.body {}
+            } else if sourceSize <= chunkSize {
+                let part = try await sendPart(
+                    body: .stream(downloadRes.body, length: .known(sourceSize)),
+                    size: sourceSize,
+                    partNumber: 1,
+                    session: session
+                )
+                completedParts.append(part)
+            } else {
+                var iterator = downloadRes.body.makeAsyncIterator()
+                var leftover = ByteBuffer()
+                var remainingTotal = sourceSize
+                var partNumber = 1
+
+                while remainingTotal > 0 {
+                    let partSize = Swift.min(chunkSize, remainingTotal)
+                    var partBuffer = ByteBuffer()
+                    partBuffer.reserveCapacity(Int(partSize))
+                    while Int64(partBuffer.readableBytes) < partSize {
+                        let need = Int(partSize) - partBuffer.readableBytes
+                        if leftover.readableBytes > 0 {
+                            let take = Swift.min(need, leftover.readableBytes)
+                            if var slice = leftover.readSlice(length: take) {
+                                partBuffer.writeBuffer(&slice)
+                            }
+                            leftover.discardReadBytes()
+                            continue
+                        }
+                        guard var frame = try await iterator.next() else { break }
+                        if frame.readableBytes <= need {
+                            partBuffer.writeBuffer(&frame)
+                        } else if var slice = frame.readSlice(length: need) {
+                            partBuffer.writeBuffer(&slice)
+                            leftover.writeBuffer(&frame)
+                        }
+                    }
+                    let actualSize = Int64(partBuffer.readableBytes)
+                    if actualSize == 0 { break }
+                    let part = try await sendPart(
+                        body: .bytes(partBuffer),
+                        size: actualSize,
+                        partNumber: partNumber,
+                        session: session
+                    )
+                    completedParts.append(part)
+                    remainingTotal -= actualSize
+                    partNumber += 1
+                }
+            }
+            try await completeMultipart(parts: completedParts, session: session)
+        } catch {
+            await abortMultipart(session: session)
+            throw error
+        }
+    }
+
     private func initiateMultipart(
         fileID: UUID?,
         filename: String,
