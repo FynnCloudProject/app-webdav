@@ -100,6 +100,9 @@ struct WebDAVController: RouteCollection {
                 }
             }
         } else {
+            if containsPlatformMetadata(segments) {
+                throw Abort(.notFound)
+            }
             guard let target = try await api.resolvePath(segments, token: user.token) else {
                 throw Abort(.notFound)
             }
@@ -119,6 +122,9 @@ struct WebDAVController: RouteCollection {
         let user = try req.auth.require(WebDAVUser.self)
         let api = apiClient(for: req)
         let segments = pathSegments(req)
+        if containsPlatformMetadata(segments) {
+            throw Abort(.notFound)
+        }
         let target = try await api.resolvePath(segments, token: user.token)
         guard target != nil else { throw Abort(.notFound) }
 
@@ -141,6 +147,7 @@ struct WebDAVController: RouteCollection {
         let api = apiClient(for: req)
         let segments = pathSegments(req)
         guard !segments.isEmpty,
+              !containsPlatformMetadata(segments),
               let file = try await api.resolvePath(segments, token: user.token) else {
             throw Abort(.notFound)
         }
@@ -151,12 +158,18 @@ struct WebDAVController: RouteCollection {
             throw Abort(.internalServerError)
         }
 
-        let res = try await api.download(fileID: fileID, headers: req.headers, token: user.token)
         if req.method == .HEAD {
-            res.body = .init()
+            let res = Response(status: .ok)
+            res.headers.replaceOrAdd(name: .contentType, value: file.contentType)
             res.headers.replaceOrAdd(name: .contentLength, value: String(file.size))
+            res.headers.replaceOrAdd(name: "Accept-Ranges", value: "bytes")
+            if let modified = file.lastModified ?? file.createdAt {
+                res.headers.replaceOrAdd(name: .lastModified, value: Self.makeHTTPDateFormatter().string(from: modified))
+            }
+            return res
         }
-        return res
+
+        return try await api.download(fileID: fileID, headers: req.headers, token: user.token)
     }
 
     func put(req: Request) async throws -> Response {
@@ -167,7 +180,7 @@ struct WebDAVController: RouteCollection {
             throw Abort(.badRequest)
         }
 
-        if isPlatformMetadata(filename) {
+        if containsPlatformMetadata(segments) {
             for try await _ in req.body {}
             return Response(status: .created)
         }
@@ -202,6 +215,9 @@ struct WebDAVController: RouteCollection {
         let api = apiClient(for: req)
         let segments = pathSegments(req)
         guard let name = segments.last, !name.isEmpty else { throw Abort(.badRequest) }
+        if containsPlatformMetadata(segments) {
+            return Response(status: .created)
+        }
 
         if try await api.resolvePath(segments, token: user.token) != nil {
             throw Abort(.methodNotAllowed, reason: "Resource already exists")
@@ -218,11 +234,11 @@ struct WebDAVController: RouteCollection {
         let user = try req.auth.require(WebDAVUser.self)
         let api = apiClient(for: req)
         let segments = pathSegments(req)
+        if containsPlatformMetadata(segments) {
+            return Response(status: .noContent)
+        }
         guard !segments.isEmpty,
               let file = try await api.resolvePath(segments, token: user.token) else {
-            if let name = segments.last, isPlatformMetadata(name) {
-                return Response(status: .noContent)
-            }
             throw Abort(.notFound)
         }
 
@@ -358,6 +374,10 @@ struct WebDAVController: RouteCollection {
             comps = Array(comps[(idx + 1)...])
         }
         return comps.map { $0.removingPercentEncoding ?? $0 }.filter { !$0.isEmpty }
+    }
+
+    private func containsPlatformMetadata(_ segments: [String]) -> Bool {
+        segments.contains(where: isPlatformMetadata)
     }
 
     private func isPlatformMetadata(_ name: String) -> Bool {

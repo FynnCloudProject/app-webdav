@@ -14,6 +14,12 @@ struct FynnCloudAPIClient: Sendable {
         return d
     }()
 
+    private static let queryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=+?#")
+        return set
+    }()
+
     init(client: HTTPClient, baseURL: String = Environment.get("FYNNCLOUD_API_URL") ?? "http://127.0.0.1:8080") {
         self.client = client
         self.baseURL = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
@@ -25,7 +31,7 @@ struct FynnCloudAPIClient: Sendable {
 
     func resolvePath(_ segments: [String], token: String) async throws -> FileIndexItemDTO? {
         let path = segments.joined(separator: "/")
-        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed) else {
             return nil
         }
 
